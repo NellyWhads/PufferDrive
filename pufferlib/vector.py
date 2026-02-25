@@ -210,10 +210,19 @@ def _worker_process(
     )
     buf["masks"][:] = True
 
+    local_buf = dict(
+        observations=np.zeros_like(buf["observations"]),
+        rewards=np.zeros_like(buf["rewards"]),
+        terminals=np.zeros_like(buf["terminals"]),
+        truncations=np.zeros_like(buf["truncations"]),
+        masks=np.ones_like(buf["masks"]),
+        actions=np.zeros_like(buf["actions"]),
+    )
+
     if is_native and num_envs == 1:
-        envs = env_creators[0](*env_args[0], **env_kwargs[0], buf=buf, seed=seed)
+        envs = env_creators[0](*env_args[0], **env_kwargs[0], buf=local_buf, seed=seed)
     else:
-        envs = Serial(env_creators, env_args, env_kwargs, num_envs, buf=buf, seed=seed * num_envs)
+        envs = Serial(env_creators, env_args, env_kwargs, num_envs, buf=local_buf, seed=seed * num_envs)
 
     semaphores = np.ndarray(num_workers, dtype=np.uint8, buffer=shm["semaphores"])
     notify = np.ndarray(num_workers, dtype=bool, buffer=shm["notify"])
@@ -233,8 +242,19 @@ def _worker_process(
         if sem == RESET:
             seed = recv_pipe.recv()
             _, infos = envs.reset(seed=seed)
+            buf["observations"][:] = local_buf["observations"]
+            buf["rewards"][:] = local_buf["rewards"]
+            buf["terminals"][:] = local_buf["terminals"]
+            buf["truncations"][:] = local_buf["truncations"]
+            buf["masks"][:] = local_buf["masks"]
         elif sem == STEP:
-            _, _, _, _, infos = envs.step(atn_arr)
+            local_buf["actions"][:] = buf["actions"]
+            _, _, _, _, infos = envs.step(local_buf["actions"])
+            buf["observations"][:] = local_buf["observations"]
+            buf["rewards"][:] = local_buf["rewards"]
+            buf["terminals"][:] = local_buf["terminals"]
+            buf["truncations"][:] = local_buf["truncations"]
+            buf["masks"][:] = local_buf["masks"]
         elif sem == CLOSE:
             envs.close()
             send_pipe.send(None)
