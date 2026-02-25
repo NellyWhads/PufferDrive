@@ -70,20 +70,29 @@ class Serial:
         self.action_space = pufferlib.spaces.joint_space(self.single_action_space, self.agents_per_batch)
         self.observation_space = pufferlib.spaces.joint_space(self.single_observation_space, self.agents_per_batch)
 
-        set_buffers(self, buf)
+        if isinstance(buf, tuple) and len(buf) == 2:
+            full_buf, list_bufs = buf
+            set_buffers(self, full_buf)
+            self._per_env_bufs = list_bufs
+        else:
+            set_buffers(self, buf)
+            self._per_env_bufs = None
 
         self.envs = []
         ptr = 0
         for i in range(num_envs):
             end = ptr + self.driver_env.num_agents
-            buf_i = dict(
-                observations=self.observations[ptr:end],
-                rewards=self.rewards[ptr:end],
-                terminals=self.terminals[ptr:end],
-                truncations=self.truncations[ptr:end],
-                masks=self.masks[ptr:end],
-                actions=self.actions[ptr:end],
-            )
+            if self._per_env_bufs is not None:
+                buf_i = self._per_env_bufs[i]
+            else:
+                buf_i = dict(
+                    observations=self.observations[ptr:end],
+                    rewards=self.rewards[ptr:end],
+                    terminals=self.terminals[ptr:end],
+                    truncations=self.truncations[ptr:end],
+                    masks=self.masks[ptr:end],
+                    actions=self.actions[ptr:end],
+                )
             ptr = end
             seed_i = seed + i if seed is not None else None
             env = env_creators[i](*env_args[i], buf=buf_i, seed=seed_i, **env_kwargs[i])
@@ -131,6 +140,16 @@ class Serial:
                 infos.append(i)
 
         self.infos = infos
+        if hasattr(self, "_per_env_bufs") and self._per_env_bufs is not None:
+            ptr = 0
+            for i in range(len(self.envs)):
+                end = ptr + self.agents_per_env[i]
+                self.observations[ptr:end] = self._per_env_bufs[i]["observations"]
+                self.rewards[ptr:end] = self._per_env_bufs[i]["rewards"]
+                self.terminals[ptr:end] = self._per_env_bufs[i]["terminals"]
+                self.truncations[ptr:end] = self._per_env_bufs[i]["truncations"]
+                self.masks[ptr:end] = self._per_env_bufs[i]["masks"]
+                ptr = end
         self._avg_infos()
 
     def send(self, actions):
@@ -156,6 +175,16 @@ class Serial:
 
             ptr = end
 
+        if hasattr(self, "_per_env_bufs") and self._per_env_bufs is not None:
+            ptr = 0
+            for i in range(len(self.envs)):
+                end = ptr + self.agents_per_env[i]
+                self.observations[ptr:end] = self._per_env_bufs[i]["observations"]
+                self.rewards[ptr:end] = self._per_env_bufs[i]["rewards"]
+                self.terminals[ptr:end] = self._per_env_bufs[i]["terminals"]
+                self.truncations[ptr:end] = self._per_env_bufs[i]["truncations"]
+                self.masks[ptr:end] = self._per_env_bufs[i]["masks"]
+                ptr = end
         self._avg_infos()
 
     def notify(self):
@@ -222,7 +251,21 @@ def _worker_process(
     if is_native and num_envs == 1:
         envs = env_creators[0](*env_args[0], **env_kwargs[0], buf=local_buf, seed=seed)
     else:
-        envs = Serial(env_creators, env_args, env_kwargs, num_envs, buf=local_buf, seed=seed * num_envs)
+        if num_envs > 1:
+            local_buf_list = [
+                dict(
+                    observations=np.zeros((num_agents, *obs_shape), dtype=obs_dtype),
+                    rewards=np.zeros((num_agents,), dtype=np.float32),
+                    terminals=np.zeros((num_agents,), dtype=bool),
+                    truncations=np.zeros((num_agents,), dtype=bool),
+                    masks=np.ones((num_agents,), dtype=bool),
+                    actions=np.zeros((num_agents, *atn_shape), dtype=atn_dtype),
+                )
+                for _ in range(num_envs)
+            ]
+            envs = Serial(env_creators, env_args, env_kwargs, num_envs, buf=(local_buf, local_buf_list), seed=seed * num_envs)
+        else:
+            envs = Serial(env_creators, env_args, env_kwargs, num_envs, buf=local_buf, seed=seed * num_envs)
 
     semaphores = np.ndarray(num_workers, dtype=np.uint8, buffer=shm["semaphores"])
     notify = np.ndarray(num_workers, dtype=bool, buffer=shm["notify"])
