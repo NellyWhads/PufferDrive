@@ -42,6 +42,7 @@ class Drive(pufferlib.PufferEnv):
         control_mode="control_vehicles",
         max_controlled_agents=32,
         map_dir="resources/drive/binaries/training",
+        force_obs_action_copy=False,
     ):
         # env
         self.dt = dt
@@ -64,6 +65,7 @@ class Drive(pufferlib.PufferEnv):
         self.resample_frequency = resample_frequency
         self.dynamics_model = dynamics_model
         self.max_controlled_agents = max_controlled_agents
+        self.force_obs_action_copy = force_obs_action_copy
 
         # Observation space calculation
         self.ego_features = {"classic": binding.EGO_FEATURES_CLASSIC, "jerk": binding.EGO_FEATURES_JERK}.get(
@@ -205,7 +207,8 @@ class Drive(pufferlib.PufferEnv):
         binding.vec_reset(self.c_envs, seed)
         self.tick = 0
         self.truncations[:] = 0
-        return self.observations, []
+        obs = self.observations.copy() if self.force_obs_action_copy else self.observations
+        return obs, []
 
     def resample_maps(self):
         """Resample environment maps.
@@ -275,6 +278,8 @@ class Drive(pufferlib.PufferEnv):
     def step(self, actions):
         self.terminals[:] = 0
         self.truncations[:] = 0
+        if self.force_obs_action_copy:
+            actions = np.asarray(actions, dtype=self.actions.dtype).copy()
         self.actions[:] = actions
         binding.vec_step(self.c_envs)
         self.tick += 1
@@ -287,7 +292,8 @@ class Drive(pufferlib.PufferEnv):
         if self.tick > 0 and self.resample_frequency > 0 and self.tick % self.resample_frequency == 0:
             self.resample_maps()
 
-        return (self.observations, self.rewards, self.terminals, self.truncations, info)
+        obs = self.observations.copy() if self.force_obs_action_copy else self.observations
+        return (obs, self.rewards, self.terminals, self.truncations, info)
 
     def get_global_agent_state(self):
         """Get current global state of all active agents.
