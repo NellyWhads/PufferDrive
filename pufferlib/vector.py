@@ -271,6 +271,7 @@ class Multiprocessing:
         zero_copy=True,
         sync_traj=True,
         overwork=False,
+        force_vector_env_copy=False,
         seed=0,
         **kwargs,
     ):
@@ -402,6 +403,7 @@ class Multiprocessing:
         self.initialized = False
         self.zero_copy = zero_copy
         self.sync_traj = sync_traj
+        self.force_vector_env_copy = force_vector_env_copy
 
         self.ready_workers = []
         self.waiting_workers = []
@@ -492,6 +494,13 @@ class Multiprocessing:
         agent_ids = self.agent_ids[w_slice].ravel()
         m = buf["masks"][w_slice].ravel()
         self.batch_mask = m
+
+        if self.force_vector_env_copy:
+            o = o.copy()
+            r = r.copy()
+            d = d.copy()
+            t = t.copy()
+            m = m.copy()
 
         return o, r, d, t, infos, agent_ids, m
 
@@ -752,7 +761,7 @@ def make(env_creator_or_creators, env_args=None, env_kwargs=None, backend=Puffer
 
     # Sanity check args
     for k in kwargs:
-        if k not in ["num_workers", "batch_size", "zero_copy", "overwork", "backend"]:
+        if k not in ["num_workers", "batch_size", "zero_copy", "overwork", "force_vector_env_copy", "backend"]:
             raise pufferlib.APIUsageError(f"Invalid argument: {k}")
 
     # TODO: First step action space check
