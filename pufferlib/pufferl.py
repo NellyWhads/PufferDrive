@@ -590,7 +590,7 @@ class PuffeRL:
         }
 
         if torch.distributed.is_initialized():
-            if torch.distributed.get_rank() != 0:
+            if torch.distributed.get_rank() == 0:
                 self.logger.log(logs, agent_steps)
                 return logs
             else:
@@ -603,10 +603,12 @@ class PuffeRL:
         self.vecenv.close()
         self.utilization.stop()
         model_path = self.save_checkpoint()
-        run_id = self.logger.run_id
-        path = os.path.join(self.config["data_dir"], f"{self.config['env']}_{run_id}.pt")
-        shutil.copy(model_path, path)
-        return path
+        if model_path is not None:
+            run_id = self.logger.run_id
+            path = os.path.join(self.config["data_dir"], f"{self.config['env']}_{run_id}.pt")
+            shutil.copy(model_path, path)
+            return path
+        return None
 
     def save_checkpoint(self):
         if torch.distributed.is_initialized():
@@ -1000,7 +1002,8 @@ class NeptuneLogger:
             self.neptune[k].append(v, step=step)
 
     def close(self, model_path):
-        self.neptune["model"].track_files(model_path)
+        if model_path is not None:
+            self.neptune["model"].track_files(model_path)
         self.neptune.stop()
 
     def download(self):
@@ -1030,9 +1033,10 @@ class WandbLogger:
         self.wandb.log(logs, step=step)
 
     def close(self, model_path):
-        artifact = self.wandb.Artifact(self.run_id, type="model")
-        artifact.add_file(model_path)
-        self.wandb.run.log_artifact(artifact)
+        if model_path is not None:
+            artifact = self.wandb.Artifact(self.run_id, type="model")
+            artifact.add_file(model_path)
+            self.wandb.run.log_artifact(artifact)
         self.wandb.finish()
 
     def download(self):
@@ -1072,9 +1076,15 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         policy = model.to(local_rank)
 
     if args["neptune"]:
-        logger = NeptuneLogger(args)
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            logger = NoLogger(args)
+        else:
+            logger = NeptuneLogger(args)
     elif args["wandb"]:
-        logger = WandbLogger(args)
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            logger = NoLogger(args)
+        else:
+            logger = WandbLogger(args)
 
     train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}))
     pufferl = PuffeRL(train_config, vecenv, policy, logger)
@@ -1106,10 +1116,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         all_logs.append(logs)
 
     pufferl.print_dashboard()
-    wandb_run_id = ""
+    wandb_run_name = ""
     wandb_url = ""
     if isinstance(pufferl.logger, WandbLogger) and pufferl.logger.wandb.run is not None:
-        wandb_run_id = pufferl.logger.run_id
+        wandb_run_name = pufferl.logger.wandb.run.name or ""
         wandb_url = pufferl.logger.wandb.run.url
     model_path = pufferl.close()
     pufferl.logger.close(model_path)
@@ -1123,8 +1133,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         sps_values = [l["SPS"] for l in all_logs if "SPS" in l and l["SPS"] > 0]
         if sps_values:
             last_log["mean_SPS"] = sum(sps_values) / len(sps_values)
-        if wandb_run_id:
-            last_log["wandb_run_id"] = wandb_run_id
+        if wandb_run_name:
+            last_log["wandb_run_name"] = wandb_run_name
             last_log["wandb_url"] = wandb_url
         run_name = args.get("benchmark_name") or args.get("wandb_name") or "run"
         _append_benchmark_csv(csv_path, run_name, last_log)
