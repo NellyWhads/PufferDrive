@@ -22,6 +22,7 @@ import configparser
 from threading import Thread
 from collections import defaultdict, deque
 from pathlib import Path
+import threading
 
 import numpy as np
 import psutil
@@ -54,7 +55,8 @@ rich.traceback.install(show_locals=False)
 
 import signal  # Aggressively exit on ctrl+c
 
-signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
+if threading.current_thread() is threading.main_thread():
+    signal.signal(signal.SIGINT, lambda sig, frame: os._exit(0))
 
 # Assume advantage kernel has been built if CUDA compiler is available
 ADVANTAGE_CUDA = shutil.which("nvcc") is not None
@@ -1057,23 +1059,29 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         master_port = os.environ.get("MASTER_PORT", "29500")
         local_rank = int(os.environ["LOCAL_RANK"])
         print(f"rank: {local_rank}, MASTER_ADDR={master_addr}, MASTER_PORT={master_port}")
-        torch.cuda.set_device(local_rank)
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(local_rank)
+        if torch.cuda.is_available():
+            device_count = torch.cuda.device_count()
+            local_device = local_rank if local_rank < device_count else 0
+            torch.cuda.set_device(local_device)
 
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv, env_name)
 
     if "LOCAL_RANK" in os.environ:
         args["train"]["device"] = torch.cuda.current_device()
-        torch.distributed.init_process_group(backend="nccl", world_size=world_size)
-        policy = policy.to(local_rank)
-        model = torch.nn.parallel.DistributedDataParallel(policy, device_ids=[local_rank], output_device=local_rank)
+        if not torch.distributed.is_initialized():
+            torch.distributed.init_process_group(backend="nccl", world_size=world_size)
+        local_device = int(args["train"]["device"])
+        policy = policy.to(local_device)
+        model = torch.nn.parallel.DistributedDataParallel(
+            policy, device_ids=[local_device], output_device=local_device
+        )
         if hasattr(policy, "lstm"):
             # model.lstm = policy.lstm
             model.hidden_size = policy.hidden_size
 
         model.forward_eval = policy.forward_eval
-        policy = model.to(local_rank)
+        policy = model.to(local_device)
 
     if args["neptune"]:
         if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
@@ -1501,12 +1509,20 @@ def ensure_drive_binary():
     """Delete existing visualize binary and rebuild it. This ensures the
     binary is always up-to-date with the latest code changes.
     """
-    if os.path.exists("./visualize"):
-        os.remove("./visualize")
+    repo_root = Path(__file__).resolve().parents[1]
+    visualize_path = repo_root / "visualize"
+    build_script = repo_root / "scripts" / "build_ocean.sh"
+
+    if visualize_path.exists():
+        visualize_path.unlink()
 
     try:
         result = subprocess.run(
-            ["bash", "scripts/build_ocean.sh", "visualize", "local"], capture_output=True, text=True, timeout=300
+            ["bash", str(build_script), "visualize", "local"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=str(repo_root),
         )
 
         if result.returncode != 0:
