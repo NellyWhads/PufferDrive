@@ -1,4 +1,12 @@
-# Benchmarking
+# Benchmark Environment Setup Notes
+
+## Installing Ray for benchmarks
+
+The Ray-based benchmarks (`scripts/train_ray.py`) require the `ray[default,train]` extras. Install them into your environment with:
+
+```bash
+uv pip install "ray[default,train]"
+```
 
 ## Simulating environment slowdown
 
