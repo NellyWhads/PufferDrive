@@ -15,6 +15,7 @@ import ast
 import time
 import random
 import shutil
+import pickle
 import subprocess
 import argparse
 import importlib
@@ -60,6 +61,11 @@ if threading.current_thread() is threading.main_thread():
 
 # Assume advantage kernel has been built if CUDA compiler is available
 ADVANTAGE_CUDA = shutil.which("nvcc") is not None
+
+
+def _ray_serialization_roundtrip(obj):
+    """Emulate Ray's serialization overhead (pickle protocol 5, Ray's primary path for task/return data)."""
+    return pickle.loads(pickle.dumps(obj, protocol=5))
 
 
 class PuffeRL:
@@ -278,6 +284,8 @@ class PuffeRL:
             d = torch.as_tensor(d).to(device)  # , non_blocking=True)
             t = torch.as_tensor(t).to(device)  # , non_blocking=True)
             done_mask = (d + t).clamp(max=1)
+            if config.get("emulate_ray_serialization"):
+                o_device, r, d, t = _ray_serialization_roundtrip((o_device, r, d, t))
 
             profile("eval_forward", epoch)
             with torch.no_grad(), self.amp_context:
@@ -320,6 +328,10 @@ class PuffeRL:
                 if l > 0:
                     trunc_mask = (t > 0) & (d == 0)
                     r = r + trunc_mask.to(r.dtype) * config["gamma"] * self.values[batch_rows, l - 1]
+                if config.get("emulate_ray_serialization"):
+                    o_device, action, logprob, r, done_mask, t, value = _ray_serialization_roundtrip(
+                        (o_device, action, logprob, r, done_mask, t, value)
+                    )
                 self.rewards[batch_rows, l] = r
                 self.terminals[batch_rows, l] = done_mask.float()
                 self.truncations[batch_rows, l] = t.float()
@@ -408,6 +420,34 @@ class PuffeRL:
             mb_values = self.values[idx]
             mb_returns = advantages[idx] + mb_values
             mb_advantages = advantages[idx]
+            if config.get("emulate_ray_serialization"):
+                (
+                    mb_prio,
+                    mb_obs,
+                    mb_actions,
+                    mb_logprobs,
+                    mb_rewards,
+                    mb_terminals,
+                    mb_truncations,
+                    mb_ratio,
+                    mb_values,
+                    mb_returns,
+                    mb_advantages,
+                ) = _ray_serialization_roundtrip(
+                    (
+                        mb_prio,
+                        mb_obs,
+                        mb_actions,
+                        mb_logprobs,
+                        mb_rewards,
+                        mb_terminals,
+                        mb_truncations,
+                        mb_ratio,
+                        mb_values,
+                        mb_returns,
+                        mb_advantages,
+                    )
+                )
 
             profile("train_forward", epoch)
             if not config["use_rnn"]:
