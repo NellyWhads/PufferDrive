@@ -1110,7 +1110,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     if "LOCAL_RANK" in os.environ:
         args["train"]["device"] = torch.cuda.current_device()
         if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(backend="nccl", world_size=world_size)
+            backend = args["train"].get("distributed_backend", "nccl")
+            torch.distributed.init_process_group(backend=backend, world_size=world_size)
         local_device = int(args["train"]["device"])
         policy = policy.to(local_device)
         model = torch.nn.parallel.DistributedDataParallel(
