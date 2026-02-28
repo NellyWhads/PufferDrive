@@ -906,7 +906,16 @@ def _append_benchmark_csv(csv_path, run_name, log):
     if file_exists:
         with open(csv_path, "r", newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            fieldnames = reader.fieldnames or list(row.keys())
+            existing_fields = reader.fieldnames or []
+            existing_rows = list(reader)
+        new_keys = [k for k in row if k not in existing_fields]
+        fieldnames = existing_fields + new_keys
+        if new_keys:
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                for existing_row in existing_rows:
+                    writer.writerow({k: existing_row.get(k, "") for k in fieldnames})
     else:
         fieldnames = list(row.keys())
     with open(csv_path, "a", newline="", encoding="utf-8") as f:
@@ -914,6 +923,26 @@ def _append_benchmark_csv(csv_path, run_name, log):
         if not file_exists:
             writer.writeheader()
         writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def _save_config_ini(ini_path, args):
+    """Write the run config as an INI file that can be reloaded for re-training."""
+    known_sections = {"vec", "env", "policy", "rnn", "train", "eval"}
+    p = configparser.ConfigParser()
+    p.add_section("base")
+    for key, value in args.items():
+        if key in known_sections:
+            if not p.has_section(key):
+                p.add_section(key)
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    p.set(key, k, str(v))
+            else:
+                p.set("base", key, str(value))
+        else:
+            p.set("base", key, str(value))
+    with open(ini_path, "w", encoding="utf-8") as f:
+        p.write(f)
 
 
 def downsample(arr, m):
@@ -1077,14 +1106,27 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         all_logs.append(logs)
 
     pufferl.print_dashboard()
+    wandb_url = ""
+    if isinstance(pufferl.logger, WandbLogger) and pufferl.logger.wandb.run is not None:
+        wandb_url = pufferl.logger.wandb.run.url
     model_path = pufferl.close()
     pufferl.logger.close(model_path)
 
     csv_path = args.get("benchmark_csv")
     if csv_path and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
         last_log = all_logs[-1] if all_logs else {}
+        uptime = pufferl.uptime
+        if uptime > 0:
+            last_log["avg_SPS"] = pufferl.global_step / uptime
+        sps_values = [l["SPS"] for l in all_logs if "SPS" in l and l["SPS"] > 0]
+        if sps_values:
+            last_log["mean_SPS"] = sum(sps_values) / len(sps_values)
+        if wandb_url:
+            last_log["wandb_url"] = wandb_url
         run_name = args.get("benchmark_name") or args.get("wandb_name") or "run"
         _append_benchmark_csv(csv_path, run_name, last_log)
+        config_path = os.path.join(os.path.dirname(csv_path), f"{run_name}.ini")
+        _save_config_ini(config_path, args)
 
     return all_logs
 
