@@ -1106,8 +1106,10 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         all_logs.append(logs)
 
     pufferl.print_dashboard()
+    wandb_run_id = ""
     wandb_url = ""
     if isinstance(pufferl.logger, WandbLogger) and pufferl.logger.wandb.run is not None:
+        wandb_run_id = pufferl.logger.run_id
         wandb_url = pufferl.logger.wandb.run.url
     model_path = pufferl.close()
     pufferl.logger.close(model_path)
@@ -1121,7 +1123,8 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         sps_values = [l["SPS"] for l in all_logs if "SPS" in l and l["SPS"] > 0]
         if sps_values:
             last_log["mean_SPS"] = sum(sps_values) / len(sps_values)
-        if wandb_url:
+        if wandb_run_id:
+            last_log["wandb_run_id"] = wandb_run_id
             last_log["wandb_url"] = wandb_url
         run_name = args.get("benchmark_name") or args.get("wandb_name") or "run"
         _append_benchmark_csv(csv_path, run_name, last_log)
