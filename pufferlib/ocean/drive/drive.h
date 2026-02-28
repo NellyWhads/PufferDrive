@@ -2176,6 +2176,10 @@ void c_step(Drive *env) {
     }
 
     compute_observations(env);
+
+#ifdef SIMULATE_SLOWDOWN_US
+    usleep(SIMULATE_SLOWDOWN_US * env->active_agent_count);
+#endif
 }
 
 typedef struct Client Client;
