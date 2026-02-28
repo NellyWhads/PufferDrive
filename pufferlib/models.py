@@ -196,6 +196,191 @@ class LSTMWrapper(nn.Module):
         return logits, values
 
 
+class TransformerWrapper(nn.Module):
+    """Wraps a policy with a transformer, matching the LSTMWrapper interface.
+
+    State is packed into the existing lstm_h / lstm_c buffers so that
+    pufferl.py requires zero changes:
+      - lstm_h: flattened obs history  (B, (max_seq_len-1) * obs_dim)
+      - lstm_c: n_valid counter in [:, 0], rest unused
+    """
+
+    def __init__(
+        self,
+        env,
+        policy,
+        input_size=128,
+        hidden_size=128,
+        d_model=32,
+        nhead=4,
+        num_layers=2,
+        dim_feedforward=48,
+        max_seq_len=12,
+    ):
+        super().__init__()
+        self.obs_shape = env.single_observation_space.shape
+        self.obs_dim = int(np.prod(self.obs_shape))
+        self.policy = policy
+        self.is_continuous = self.policy.is_continuous
+
+        self.d_model = d_model
+        self.max_seq_len = max_seq_len
+        self.hist_len = max_seq_len - 1
+
+        self.hidden_size = self.hist_len * self.obs_dim
+
+        self.obs_embed = nn.Linear(self.obs_dim, d_model)
+
+        self.max_positions = max(2 * max_seq_len, 128)
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.max_positions, d_model))
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=0.0,
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers,
+            norm=nn.LayerNorm(d_model),
+            enable_nested_tensor=False,
+        )
+
+        self.is_multidiscrete = isinstance(env.single_action_space, pufferlib.spaces.MultiDiscrete)
+        if self.is_multidiscrete:
+            self.action_nvec = tuple(env.single_action_space.nvec)
+            num_atns = sum(self.action_nvec)
+        elif self.is_continuous:
+            num_atns = env.single_action_space.shape[0]
+        else:
+            num_atns = env.single_action_space.n
+
+        if self.is_continuous:
+            self.decoder_mean = pufferlib.pytorch.layer_init(nn.Linear(d_model, num_atns), std=0.01)
+            self.decoder_logstd = nn.Parameter(torch.zeros(1, num_atns))
+        else:
+            self.decoder = pufferlib.pytorch.layer_init(nn.Linear(d_model, num_atns), std=0.01)
+
+        self.value_head = pufferlib.pytorch.layer_init(nn.Linear(d_model, 1), std=1)
+
+        self._init_weights()
+
+    def _init_weights(self):
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        nn.init.trunc_normal_(self.obs_embed.weight, std=0.02)
+        nn.init.zeros_(self.obs_embed.bias)
+
+    def _causal_mask(self, T, device):
+        return torch.triu(torch.ones((T, T), dtype=torch.bool, device=device), diagonal=1)
+
+    def _decode(self, features):
+        if self.is_multidiscrete:
+            logits = self.decoder(features).split(self.action_nvec, dim=-1)
+        elif self.is_continuous:
+            mean = self.decoder_mean(features)
+            logstd = self.decoder_logstd.expand_as(mean)
+            std = torch.exp(logstd)
+            logits = torch.distributions.Normal(mean, std)
+        else:
+            logits = self.decoder(features)
+        values = self.value_head(features)
+        return logits, values
+
+    def _unpack_state(self, state):
+        lstm_h = state["lstm_h"]
+        lstm_c = state["lstm_c"]
+        if lstm_h is None:
+            return None, None
+        B = lstm_h.shape[0]
+        history = lstm_h.view(B, self.hist_len, self.obs_dim)
+        n_valid = lstm_c[:, 0:1].long()
+        return history, n_valid
+
+    def _pack_state(self, state, history, n_valid):
+        B = history.shape[0]
+        state["lstm_h"] = history.reshape(B, -1)
+        lstm_c = torch.zeros(B, self.hidden_size, device=history.device)
+        lstm_c[:, 0:1] = n_valid.float()
+        state["lstm_c"] = lstm_c
+
+    def _encode_sequence(self, obs_seq, key_padding_mask=None):
+        B, T, _ = obs_seq.shape
+        tokens = self.obs_embed(obs_seq.float())
+        tokens = tokens + self.pos_embed[:, :T]
+
+        if key_padding_mask is not None:
+            tokens = tokens * (~key_padding_mask).unsqueeze(-1)
+
+        causal_mask = self._causal_mask(T, obs_seq.device)
+        encoded = self.transformer(
+            tokens,
+            mask=causal_mask,
+            src_key_padding_mask=key_padding_mask,
+            is_causal=True,
+        )
+        return encoded
+
+    def forward_eval(self, observations, state):
+        B = observations.shape[0]
+        obs_flat = observations.view(B, 1, self.obs_dim)
+
+        history, n_valid = self._unpack_state(state)
+
+        if history is not None:
+            full_seq = torch.cat([history, obs_flat], dim=1)
+            T_full = full_seq.shape[1]
+
+            n = n_valid.squeeze(-1)
+            first_valid = (self.hist_len - n).clamp(min=0)
+            positions = torch.arange(T_full, device=observations.device)
+            key_padding_mask = positions.unsqueeze(0) < first_valid.unsqueeze(1)
+
+            encoded = self._encode_sequence(full_seq, key_padding_mask)
+            features = encoded[:, -1]
+
+            new_history = full_seq[:, 1:]
+            new_n_valid = (n_valid + 1).clamp(max=self.hist_len)
+            self._pack_state(state, new_history, new_n_valid)
+        else:
+            encoded = self._encode_sequence(obs_flat)
+            features = encoded[:, -1]
+
+        logits, values = self._decode(features)
+        state["hidden"] = features
+        return logits, values
+
+    def forward(self, observations, state):
+        x = observations
+        x_shape, space_shape = x.shape, self.obs_shape
+        x_n, space_n = len(x_shape), len(space_shape)
+
+        if x_shape[-space_n:] != space_shape:
+            raise ValueError("Invalid input tensor shape", x.shape)
+
+        if x_n == space_n + 1:
+            B, TT = x_shape[0], 1
+        elif x_n == space_n + 2:
+            B, TT = x_shape[:2]
+        else:
+            raise ValueError("Invalid input tensor shape", x.shape)
+
+        obs_seq = x.reshape(B, TT, self.obs_dim).float()
+
+        encoded = self._encode_sequence(obs_seq)
+
+        flat_features = encoded.reshape(B * TT, self.d_model)
+        logits, values = self._decode(flat_features)
+        values = values.reshape(B, TT)
+
+        state["hidden"] = encoded
+        state["lstm_h"] = None
+        state["lstm_c"] = None
+        return logits, values
+
+
 class Convolutional(nn.Module):
     def __init__(
         self,
