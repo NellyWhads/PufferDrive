@@ -7,6 +7,7 @@ import warnings
 
 warnings.filterwarnings("error", category=RuntimeWarning)
 
+import csv
 import os
 import sys
 import glob
@@ -896,6 +897,25 @@ class Utilization(Thread):
         self.stopped = True
 
 
+def _append_benchmark_csv(csv_path, run_name, log):
+    """Append one row to a benchmark CSV. Only call from rank 0 in DDP."""
+    if not log:
+        return
+    row = {"run_name": run_name, **log}
+    file_exists = os.path.isfile(csv_path) and os.path.getsize(csv_path) > 0
+    if file_exists:
+        with open(csv_path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fieldnames = reader.fieldnames or list(row.keys())
+    else:
+        fieldnames = list(row.keys())
+    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
 def downsample(arr, m):
     if len(arr) < m:
         return arr
@@ -1059,6 +1079,13 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     pufferl.print_dashboard()
     model_path = pufferl.close()
     pufferl.logger.close(model_path)
+
+    csv_path = args.get("benchmark_csv")
+    if csv_path and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+        last_log = all_logs[-1] if all_logs else {}
+        run_name = args.get("benchmark_name") or args.get("wandb_name") or "run"
+        _append_benchmark_csv(csv_path, run_name, last_log)
+
     return all_logs
 
 
@@ -1524,6 +1551,18 @@ def load_config(env_name, config_dir=None):
     parser.add_argument("--local-rank", type=int, default=0, help="Used by torchrun for DDP")
     parser.add_argument("--tag", type=str, default=None, help="Tag for experiment")
     parser.add_argument("--sanity-maps", nargs="*", default=None, help="Optional list of sanity map base names to run")
+    parser.add_argument(
+        "--benchmark-csv",
+        type=str,
+        default=None,
+        help="If set, append one row of run metrics to this CSV file after training",
+    )
+    parser.add_argument(
+        "--benchmark-name",
+        type=str,
+        default=None,
+        help="Run name stored in the benchmark CSV row (used with --benchmark-csv)",
+    )
     args = parser.parse_known_args()[0]
 
     if config_dir is None:
